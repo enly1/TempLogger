@@ -1,12 +1,14 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -396,6 +398,9 @@ func normalizeStoredSensorDeviceIDs(ctx context.Context, db *sql.DB) error {
 }
 
 func initHistory(ctx context.Context, db *sql.DB, csvPath string) error {
+	var hasAggregates int
+	_ = db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sensor_aggregates'").Scan(&hasAggregates)
 	if _, err := db.ExecContext(ctx, `
 		PRAGMA busy_timeout = 5000;
 		PRAGMA journal_mode = WAL;
@@ -410,11 +415,27 @@ func initHistory(ctx context.Context, db *sql.DB, csvPath string) error {
 			PRIMARY KEY(at, device_id, format)
 		);
 		CREATE INDEX IF NOT EXISTS sensor_readings_at ON sensor_readings(at);
+		CREATE INDEX IF NOT EXISTS sensor_readings_device_at ON sensor_readings(device_id, at);
+		CREATE TABLE IF NOT EXISTS sensor_aggregates (
+			bucket_ns INTEGER NOT NULL,
+			device_id TEXT NOT NULL,
+			at INTEGER NOT NULL,
+			temperature REAL,
+			humidity REAL,
+			battery REAL,
+			millivolts REAL,
+			rssi INTEGER NOT NULL,
+			PRIMARY KEY (bucket_ns, device_id, at)
+		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS sensor_aggregates_bucket_at ON sensor_aggregates(bucket_ns, at);
 		CREATE TABLE IF NOT EXISTS sensor_aliases (
 			device_id TEXT PRIMARY KEY, alias TEXT NOT NULL
 		);
 	`); err != nil {
 		return err
+	}
+	if hasAggregates == 0 {
+		log.Print("Initialized sensor_aggregates table and indexes")
 	}
 	if err := normalizeStoredSensorDeviceIDs(ctx, db); err != nil {
 		return fmt.Errorf("normalize sensor device IDs: %w", err)
@@ -443,15 +464,126 @@ func initHistory(ctx context.Context, db *sql.DB, csvPath string) error {
 	}
 	// Bring the existing single-sensor history into the normalized chart store
 	// so it remains visible alongside readings collected after the upgrade.
-	if _, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO sensor_readings
+	migratedResult, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO sensor_readings
 		(at, device_id, name, format, temperature, humidity, battery, millivolts, rssi)
 		SELECT r.at, ?, '', 'ATC', r.temperature, r.humidity, r.battery, r.millivolts, r.rssi
-		FROM readings r WHERE NOT EXISTS (SELECT 1 FROM deleted_readings d WHERE d.at = r.at)`, "A4C138EA80E1"); err != nil {
+		FROM readings r WHERE NOT EXISTS (SELECT 1 FROM deleted_readings d WHERE d.at = r.at)`, "A4C138EA80E1")
+	if err != nil {
 		return fmt.Errorf("migrate existing chart readings: %w", err)
+	}
+	if migrated, _ := migratedResult.RowsAffected(); migrated > 0 {
+		log.Printf("Migrated %d legacy readings into sensor_readings", migrated)
 	}
 	if imported > 0 {
 		log.Printf("Imported %d readings from %s", imported, csvPath)
+		if err := rebuildSensorAggregates(ctx, db); err != nil {
+			return fmt.Errorf("rebuild sensor aggregates: %w", err)
+		}
+	} else if err := updateSensorAggregates(ctx, db); err != nil {
+		return fmt.Errorf("update sensor aggregates: %w", err)
 	}
+	return nil
+}
+
+var aggregateBucketsNs = []int64{
+	int64(time.Minute),
+	int64(5 * time.Minute),
+	int64(15 * time.Minute),
+	int64(time.Hour),
+}
+
+// updateSensorAggregates incrementally rolls up new raw sensor_readings into
+// sensor_aggregates for all configured bucket resolutions.
+func updateSensorAggregates(ctx context.Context, db *sql.DB) error {
+	start := time.Now()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var totalRows int64
+	for _, bucketNs := range aggregateBucketsNs {
+		var lastAt int64
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COALESCE(MAX(at), 0) FROM sensor_aggregates WHERE bucket_ns = ?", bucketNs).Scan(&lastAt); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO sensor_aggregates
+				(bucket_ns, device_id, at, temperature, humidity, battery, millivolts, rssi)
+			SELECT
+				?,
+				device_id,
+				(at / ?) * ? AS bucket_at,
+				AVG(temperature),
+				AVG(humidity),
+				AVG(battery),
+				AVG(millivolts),
+				CAST(ROUND(AVG(rssi)) AS INTEGER)
+			FROM sensor_readings
+			WHERE at >= ?
+			GROUP BY device_id, bucket_at`,
+			bucketNs, bucketNs, bucketNs, lastAt)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			totalRows += n
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if totalRows > 0 {
+		log.Printf("Updated sensor aggregates: %d bucket rows across %d resolutions in %s",
+			totalRows, len(aggregateBucketsNs), time.Since(start).Round(time.Millisecond))
+	}
+	return nil
+}
+
+// rebuildSensorAggregates clears sensor_aggregates and regenerates all
+// aggregate buckets from the raw sensor_readings table.
+func rebuildSensorAggregates(ctx context.Context, db *sql.DB) error {
+	start := time.Now()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sensor_aggregates"); err != nil {
+		return err
+	}
+	var totalRows int64
+	for _, bucketNs := range aggregateBucketsNs {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO sensor_aggregates
+				(bucket_ns, device_id, at, temperature, humidity, battery, millivolts, rssi)
+			SELECT
+				?,
+				device_id,
+				(at / ?) * ? AS bucket_at,
+				AVG(temperature),
+				AVG(humidity),
+				AVG(battery),
+				AVG(millivolts),
+				CAST(ROUND(AVG(rssi)) AS INTEGER)
+			FROM sensor_readings
+			GROUP BY device_id, bucket_at`,
+			bucketNs, bucketNs, bucketNs)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			totalRows += n
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	log.Printf("Rebuilt sensor aggregates: %d bucket rows across %d resolutions in %s",
+		totalRows, len(aggregateBucketsNs), time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -549,6 +681,10 @@ func deleteHistoryBetween(ctx context.Context, db *sql.DB, from, to int64) (int6
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if deleted > 0 {
+		log.Printf("Deleted %d readings (%s to %s)",
+			deleted, time.Unix(0, from).Format(time.RFC3339), time.Unix(0, to).Format(time.RFC3339))
+	}
 	return deleted, nil
 }
 
@@ -591,11 +727,189 @@ func deleteSensorHistoryBetween(ctx context.Context, db *sql.DB, from, to int64,
 			return 0, err
 		}
 		deleted += count
+		for _, bucketNs := range aggregateBucketsNs {
+			bucketFrom := (from / bucketNs) * bucketNs
+			bucketTo := (to / bucketNs) * bucketNs
+			if _, err := tx.ExecContext(ctx,
+				"DELETE FROM sensor_aggregates WHERE bucket_ns = ? AND device_id = ? AND at BETWEEN ? AND ?",
+				bucketNs, deviceID, bucketFrom, bucketTo); err != nil {
+				return 0, err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR REPLACE INTO sensor_aggregates
+					(bucket_ns, device_id, at, temperature, humidity, battery, millivolts, rssi)
+				SELECT
+					?,
+					device_id,
+					(at / ?) * ? AS bucket_at,
+					AVG(temperature),
+					AVG(humidity),
+					AVG(battery),
+					AVG(millivolts),
+					CAST(ROUND(AVG(rssi)) AS INTEGER)
+				FROM sensor_readings
+				WHERE device_id = ? AND at BETWEEN ? AND ?
+				GROUP BY device_id, bucket_at`,
+				bucketNs, bucketNs, bucketNs, deviceID, bucketFrom, bucketTo+bucketNs-1); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if deleted > 0 {
+		log.Printf("Deleted %d readings for %d sensor(s) (%s to %s) and updated aggregates",
+			deleted, len(deviceIDs), time.Unix(0, from).Format(time.RFC3339), time.Unix(0, to).Format(time.RFC3339))
+	}
 	return deleted, nil
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	writer io.Writer
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	return g.writer.Write(b)
+}
+
+func withGzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		defer gz.Close()
+		w.Header().Set("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Del("Content-Length")
+		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, writer: gz}, r)
+	})
+}
+
+func chooseAggregateBucket(idealNs int64) int64 {
+	// aggregateBucketsNs is ordered [1m, 5m, 15m, 1h]; pick the coarsest
+	// pre-computed bucket that is <= idealNs.
+	var chosen int64
+	for _, b := range aggregateBucketsNs {
+		if b <= idealNs {
+			chosen = b
+		}
+	}
+	return chosen
+}
+
+func querySensorReadings(ctx context.Context, db *sql.DB, fromMs, toMs int64, gap time.Duration, buckets int64, mode string) ([]dashboardSensorReading, error) {
+	fromNs := fromMs * int64(time.Millisecond)
+	toNs := (toMs+1)*int64(time.Millisecond) - 1
+	buckets = max(int64(1), buckets)
+	spanNs := max(int64(1), toNs-fromNs)
+	idealNs := max(int64(1), spanNs/buckets)
+
+	useRaw := false
+	if mode == "raw" {
+		if spanNs <= int64(6*time.Hour) {
+			var rawCount int64
+			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sensor_readings WHERE at BETWEEN ? AND ?", fromNs, toNs).Scan(&rawCount); err != nil {
+				return nil, err
+			}
+			useRaw = rawCount <= buckets*2
+		}
+	} else if idealNs < int64(time.Minute) && spanNs <= int64(time.Hour) {
+		useRaw = true
+	}
+
+	var rows *sql.Rows
+	var err error
+	effectiveGapNs := gap.Nanoseconds()
+
+	if useRaw {
+		rows, err = db.QueryContext(ctx, `
+			SELECT at, device_id, format, temperature, humidity, battery, millivolts, rssi
+			FROM sensor_readings
+			WHERE at BETWEEN ? AND ?
+			ORDER BY device_id, at`, fromNs, toNs)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		bucketNs := chooseAggregateBucket(idealNs)
+		if bucketNs == 0 {
+			bucketNs = aggregateBucketsNs[0] // 1m fallback
+		}
+		effectiveGapNs = max(effectiveGapNs, bucketNs*2)
+		estimatedPoints := spanNs / bucketNs
+		if estimatedPoints <= buckets*2 {
+			rows, err = db.QueryContext(ctx, `
+				SELECT at, device_id, '', temperature, humidity, battery, millivolts, rssi
+				FROM sensor_aggregates
+				WHERE bucket_ns = ? AND at BETWEEN ? AND ?
+				ORDER BY device_id, at`, bucketNs, fromNs, toNs)
+		} else {
+			queryBucketNs := max(bucketNs, spanNs/buckets)
+			effectiveGapNs = max(effectiveGapNs, queryBucketNs*2)
+			rows, err = db.QueryContext(ctx, `
+				SELECT
+					MIN(at) AS bucket_at,
+					device_id,
+					'',
+					AVG(temperature),
+					AVG(humidity),
+					AVG(battery),
+					AVG(millivolts),
+					CAST(ROUND(AVG(rssi)) AS INTEGER)
+				FROM sensor_aggregates
+				WHERE bucket_ns = ? AND at BETWEEN ? AND ?
+				GROUP BY device_id, (at - ?) / ?
+				ORDER BY device_id, bucket_at`, bucketNs, fromNs, toNs, fromNs, queryBucketNs)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer rows.Close()
+
+	readings := make([]dashboardSensorReading, 0)
+	var prevDevice string
+	var prevAtNs int64
+	var segment int64
+	for rows.Next() {
+		var p dashboardSensorReading
+		var atNs int64
+		if err := rows.Scan(&atNs, &p.DeviceID, &p.Format, &p.Temperature, &p.Humidity, &p.Battery, &p.Millivolts, &p.RSSI); err != nil {
+			return nil, err
+		}
+		if p.DeviceID != prevDevice {
+			prevDevice = p.DeviceID
+			segment = 0
+		} else if atNs-prevAtNs > effectiveGapNs {
+			segment++
+		}
+		prevAtNs = atNs
+		p.At = atNs / int64(time.Millisecond)
+		p.Segment = segment
+		readings = append(readings, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if useRaw && int64(len(readings)) > buckets*2 {
+		readings = sampleSensorReadings(readings, fromMs, toMs, buckets)
+	} else {
+		sort.Slice(readings, func(i, j int) bool {
+			if readings[i].At == readings[j].At {
+				return readings[i].DeviceID < readings[j].DeviceID
+			}
+			return readings[i].At < readings[j].At
+		})
+	}
+	return readings, nil
 }
 
 func dashboardHandler(db *sql.DB, interval time.Duration, status *atomic.Value) http.Handler {
@@ -631,40 +945,58 @@ func dashboardHandler(db *sql.DB, interval time.Duration, status *atomic.Value) 
 			return
 		}
 		var first sql.NullInt64
-		if err := db.QueryRowContext(r.Context(), "SELECT MIN(at) FROM (SELECT at FROM readings UNION ALL SELECT at FROM sensor_readings)").Scan(&first); err != nil {
+		if err := db.QueryRowContext(r.Context(), "SELECT MIN(at) FROM sensor_readings").Scan(&first); err != nil {
 			log.Print(err)
 			http.Error(w, "Could not read history", http.StatusInternalServerError)
 			return
 		}
-		rows, err := db.QueryContext(r.Context(), `WITH ranked AS (
-			SELECT at, device_id, format, temperature, humidity, battery, millivolts, rssi,
-			ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY at DESC) AS row_number
-			FROM sensor_readings
-		) SELECT at, device_id, format, temperature, humidity, battery, millivolts, rssi
-		FROM ranked WHERE row_number = 1 ORDER BY device_id`)
+		if !first.Valid {
+			if err := db.QueryRowContext(r.Context(), "SELECT MIN(at) FROM readings").Scan(&first); err != nil {
+				log.Print(err)
+				http.Error(w, "Could not read history", http.StatusInternalServerError)
+				return
+			}
+		}
+		deviceRows, err := db.QueryContext(r.Context(), "SELECT DISTINCT device_id FROM sensor_readings ORDER BY device_id")
 		if err != nil {
 			log.Print(err)
 			http.Error(w, "Could not read current sensor values", http.StatusInternalServerError)
 			return
 		}
-		latestSensors := make([]dashboardSensorReading, 0)
-		for rows.Next() {
+		var deviceIDs []string
+		for deviceRows.Next() {
+			var id string
+			if err := deviceRows.Scan(&id); err != nil {
+				deviceRows.Close()
+				http.Error(w, "Could not read current sensor values", http.StatusInternalServerError)
+				return
+			}
+			deviceIDs = append(deviceIDs, id)
+		}
+		if err := deviceRows.Err(); err != nil {
+			deviceRows.Close()
+			log.Print(err)
+			http.Error(w, "Could not read current sensor values", http.StatusInternalServerError)
+			return
+		}
+		deviceRows.Close()
+		latestSensors := make([]dashboardSensorReading, 0, len(deviceIDs))
+		for _, id := range deviceIDs {
 			var sensor dashboardSensorReading
-			if err := rows.Scan(&sensor.At, &sensor.DeviceID, &sensor.Format, &sensor.Temperature, &sensor.Humidity, &sensor.Battery, &sensor.Millivolts, &sensor.RSSI); err != nil {
-				rows.Close()
+			err := db.QueryRowContext(r.Context(), `SELECT at, device_id, format, temperature, humidity, battery, millivolts, rssi
+				FROM sensor_readings WHERE device_id = ? ORDER BY at DESC LIMIT 1`, id).
+				Scan(&sensor.At, &sensor.DeviceID, &sensor.Format, &sensor.Temperature, &sensor.Humidity, &sensor.Battery, &sensor.Millivolts, &sensor.RSSI)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				log.Print(err)
 				http.Error(w, "Could not read current sensor values", http.StatusInternalServerError)
 				return
 			}
 			sensor.At /= int64(time.Millisecond)
 			latestSensors = append(latestSensors, sensor)
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			log.Print(err)
-			http.Error(w, "Could not read current sensor values", http.StatusInternalServerError)
-			return
-		}
-		rows.Close()
 		for i := range latestSensors {
 			if latestSensors[i].Temperature == nil {
 				continue
@@ -760,6 +1092,11 @@ func dashboardHandler(db *sql.DB, interval time.Duration, status *atomic.Value) 
 			http.Error(w, "Could not save sensor alias", http.StatusInternalServerError)
 			return
 		}
+		if request.Alias == "" {
+			log.Printf("Cleared alias for sensor %s", deviceID)
+		} else {
+			log.Printf("Updated alias for sensor %s to %q", deviceID, request.Alias)
+		}
 		sendJSON(w, map[string]string{"deviceId": deviceID, "alias": request.Alias})
 	})
 	mux.HandleFunc("GET /api/sensor-readings", func(w http.ResponseWriter, r *http.Request) {
@@ -769,39 +1106,32 @@ func dashboardHandler(db *sql.DB, interval time.Duration, status *atomic.Value) 
 			http.Error(w, "Expected a valid from/to range in milliseconds", http.StatusBadRequest)
 			return
 		}
-		rows, err := db.QueryContext(r.Context(), `WITH ordered AS (
-			SELECT *, at - LAG(at) OVER (PARTITION BY device_id ORDER BY at) AS elapsed
-			FROM sensor_readings WHERE at BETWEEN ? AND ?
-		), segmented AS (
-			SELECT *, SUM(CASE WHEN elapsed > ? THEN 1 ELSE 0 END) OVER (PARTITION BY device_id ORDER BY at) AS segment FROM ordered
-		) SELECT at, device_id, format, temperature, humidity, battery, millivolts, rssi, segment
-		FROM segmented ORDER BY at`, from*int64(time.Millisecond), (to+1)*int64(time.Millisecond)-1, max(90*time.Second, interval*3).Nanoseconds())
-		if err != nil {
-			http.Error(w, "Could not read sensor history", http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-		readings := make([]dashboardSensorReading, 0)
-		for rows.Next() {
-			var p dashboardSensorReading
-			if err := rows.Scan(&p.At, &p.DeviceID, &p.Format, &p.Temperature, &p.Humidity, &p.Battery, &p.Millivolts, &p.RSSI, &p.Segment); err != nil {
-				http.Error(w, "Could not read sensor history", http.StatusInternalServerError)
-				return
-			}
-			p.At /= int64(time.Millisecond)
-			readings = append(readings, p)
-		}
-		if err := rows.Err(); err != nil {
-			http.Error(w, "Could not read sensor history", http.StatusInternalServerError)
-			return
-		}
 		buckets := int64(750)
 		if raw := r.URL.Query().Get("buckets"); raw != "" {
 			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= 5000 {
 				buckets = n
 			}
 		}
-		readings = sampleSensorReadings(readings, from, to, buckets)
+		mode := r.URL.Query().Get("mode")
+		if mode != "raw" {
+			mode = "smooth"
+		}
+		readings, err := querySensorReadings(r.Context(), db, from, to, max(90*time.Second, interval*3), buckets, mode)
+		if err != nil {
+			log.Print(err)
+			http.Error(w, "Could not read sensor history", http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Query().Get("format") == "compact" {
+			series := make(map[string][][7]any)
+			for _, p := range readings {
+				series[p.DeviceID] = append(series[p.DeviceID], [7]any{
+					p.At, p.Temperature, p.Humidity, p.Battery, p.Millivolts, p.RSSI, p.Segment,
+				})
+			}
+			sendJSON(w, map[string]any{"series": series})
+			return
+		}
 		sendJSON(w, readings)
 	})
 	mux.HandleFunc("DELETE /api/readings", func(w http.ResponseWriter, r *http.Request) {
@@ -839,7 +1169,7 @@ func dashboardHandler(db *sql.DB, interval time.Duration, status *atomic.Value) 
 		}
 		sendJSON(w, map[string]int64{"deleted": deleted})
 	})
-	return mux
+	return withGzip(mux)
 }
 
 func runDashboard(dbPath, csvPath, bind string, port int, interval time.Duration, viewOnly bool, proxyHosts []string, proxyKey string, localBLE bool) error {
@@ -897,10 +1227,16 @@ func runDashboardCollector(ctx context.Context, db *sql.DB, _ time.Duration, sta
 		log.Print("Requested local BLE scanning")
 		go collectLocalSensors(ctx, sink)
 	}
+	rollupTicker := time.NewTicker(time.Minute)
+	defer rollupTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-rollupTicker.C:
+			if err := updateSensorAggregates(ctx, db); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("Aggregate compaction warning: %v", err)
+			}
 		case result := <-events:
 			if result.err != nil {
 				log.Print(result.err)

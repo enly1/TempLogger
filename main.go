@@ -1748,6 +1748,7 @@ func main() {
 	port := flag.Int("port", 9000, "local dashboard port")
 	bind := flag.String("bind", "127.0.0.1", "dashboard listen address")
 	db := flag.String("db", "readings.sqlite", "SQLite database for dashboard mode")
+	rebuildAggregates := flag.Bool("rebuild-aggregates", false, "regenerate all pre-computed aggregate buckets from raw sensor readings")
 	flag.Parse()
 	if *proxies != "" && !*web {
 		fmt.Fprintln(os.Stderr, "--proxies can only be used with --web")
@@ -1827,7 +1828,26 @@ func main() {
 	}
 	if *interval == 0 {
 		*interval = 15 * time.Minute
-		if *web {
+		if *rebuildAggregates {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		sqliteDB, err := openHistory(ctx, *db, *path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open SQLite history: %v\n", err)
+			os.Exit(1)
+		}
+		if err := rebuildSensorAggregates(ctx, sqliteDB); err != nil {
+			_ = sqliteDB.Close()
+			fmt.Fprintf(os.Stderr, "rebuild sensor aggregates: %v\n", err)
+			os.Exit(1)
+		}
+		_ = sqliteDB.Close()
+		log.Printf("Rebuilt sensor aggregates in %s", *db)
+		if !*web {
+			return
+		}
+	}
+	if *web {
 			// Web mode retains every matching BLE broadcast unless the user
 			// explicitly supplies --interval to sample less frequently.
 			*interval = 0
@@ -1861,6 +1881,25 @@ func main() {
 					return
 				}
 			}
+		}
+	}
+	if *rebuildAggregates {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		sqliteDB, err := openHistory(ctx, *db, *path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open SQLite history: %v\n", err)
+			os.Exit(1)
+		}
+		if err := rebuildSensorAggregates(ctx, sqliteDB); err != nil {
+			_ = sqliteDB.Close()
+			fmt.Fprintf(os.Stderr, "rebuild sensor aggregates: %v\n", err)
+			os.Exit(1)
+		}
+		_ = sqliteDB.Close()
+		log.Printf("Rebuilt sensor aggregates in %s", *db)
+		if !*web {
+			return
 		}
 	}
 	if *web {

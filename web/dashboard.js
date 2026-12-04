@@ -19,7 +19,7 @@ const clock = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-di
 const dateTime = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
 const date = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric'});
 let span = 86400000, range = span, pinnedEnd = null;
-let points = [], sensorPoints = [], sensors = [], displayed, cursor = null, hoveredCanvas = null, request = 0;
+let points = [], sensorPoints = [], sensorGroups = new Map(), sensors = [], displayed, cursor = null, hoveredCanvas = null, request = 0;
 let latestSensorReadings = [];
 const selectedSensors = new Set();
 const knownSensors = new Set();
@@ -69,41 +69,25 @@ function mockReadings(from, to, buckets) {
   return [...byTime.values()].sort((a, b) => a.at - b.at);
 }
 
-function sampleSensorRows(rows, from, to, buckets) {
-  const width = Math.max(1, (to - from) / Math.max(1, buckets));
-  const grouped = new Map();
-  for (const row of rows) {
-    if (!grouped.has(row.deviceId)) grouped.set(row.deviceId, []);
-    grouped.get(row.deviceId).push(row);
-  }
-  const result = [];
-  for (const series of grouped.values()) {
-    const keep = new Set([0, series.length - 1]);
-    const byBucket = new Map();
-    for (let i = 0; i < series.length; i++) {
-      if (i && series[i].segment !== series[i - 1].segment) { keep.add(i - 1); keep.add(i); }
-      const bucket = Math.floor((series[i].at - from) / width);
-      if (!byBucket.has(bucket)) byBucket.set(bucket, []);
-      byBucket.get(bucket).push(i);
-    }
-    for (const indexes of byBucket.values()) {
-      keep.add(indexes[0]); keep.add(indexes[indexes.length - 1]);
-      for (const field of ['temperature', 'humidity', 'battery', 'millivolts']) {
-        const valid = indexes.filter(i => series[i][field] != null);
-        if (!valid.length) continue;
-        keep.add(valid.reduce((best, i) => series[i][field] < series[best][field] ? i : best));
-        keep.add(valid.reduce((best, i) => series[i][field] > series[best][field] ? i : best));
-      }
-    }
-    for (const i of [...keep].sort((a, b) => a - b)) result.push(series[i]);
-  }
-  return result.sort((a, b) => a.at - b.at || a.deviceId.localeCompare(b.deviceId));
-}
-
 async function readJSON(url) {
   const response = await fetch(url);
   if (!response.ok) throw new Error('Dashboard data unavailable');
   return response.json();
+}
+
+function unpackCompactSeries(payload) {
+  const groups = new Map();
+  const flat = [];
+  const series = payload?.series || {};
+  for (const [deviceId, tuples] of Object.entries(series)) {
+    const list = tuples.map(([at, temperature, humidity, battery, millivolts, rssi, segment]) => ({
+      at, deviceId, temperature, humidity, battery, millivolts, rssi, segment
+    }));
+    groups.set(deviceId, list);
+    for (const item of list) flat.push(item);
+  }
+  flat.sort((a, b) => a.at - b.at || a.deviceId.localeCompare(b.deviceId));
+  return {groups, flat};
 }
 
 async function refresh() {
@@ -119,22 +103,28 @@ async function refresh() {
     }
     const from = Math.max(0, to - span);
     const plotWidth = Math.max(1, charts[0].canvas.clientWidth - 62);
-    const buckets = Math.min(MAX_BUCKETS, Math.max(1, Math.ceil(plotWidth * BUCKETS_PER_PIXEL)));
-    const key = [range, span, pinnedEnd, next.latest?.at, next.first, buckets,
+    const buckets = chartMode === 'smooth'
+      ? Math.min(MAX_BUCKETS, Math.max(150, SMOOTH_POINTS * 2))
+      : Math.min(1000, Math.max(1, Math.ceil(plotWidth)));
+    const key = [range, span, pinnedEnd, next.latest?.at, next.first, buckets, chartMode,
       pinnedEnd === null && range !== 0 ? Math.floor(to / Math.max(1000, span / 600)) : null].join('/');
     if (displayed?.key !== key) {
       if (mockMode) {
         points = mockReadings(from, to, buckets);
         sensorPoints = [];
+        sensorGroups = new Map();
       } else {
-        const [rows, allSensors, sensorRows] = await Promise.all([
-          readJSON('/api/readings?from=' + from + '&to=' + to + '&buckets=' + buckets),
+        const hasSensors = Array.isArray(next.latestSensors) && next.latestSensors.length > 0;
+        const [rows, allSensors, sensorPayload] = await Promise.all([
+          hasSensors ? Promise.resolve([]) : readJSON('/api/readings?from=' + from + '&to=' + to + '&buckets=' + buckets),
           readJSON('/api/sensors'),
-          readJSON('/api/sensor-readings?from=' + from + '&to=' + to + '&buckets=' + buckets)
+          readJSON('/api/sensor-readings?from=' + from + '&to=' + to + '&buckets=' + buckets + '&mode=' + chartMode + '&format=compact')
         ]);
         if (version !== request) return;
         points = rows;
-        sensorPoints = sampleSensorRows(sensorRows, from, to, buckets);
+        const unpacked = unpackCompactSeries(sensorPayload);
+        sensorPoints = unpacked.flat;
+        sensorGroups = unpacked.groups;
         sensors = allSensors;
         for (const sensor of sensors) {
           if (!knownSensors.has(sensor.deviceId)) selectedSensors.add(sensor.deviceId);
@@ -148,7 +138,11 @@ async function refresh() {
         }
         renderSensorToggles();
       }
-      displayed = {from, to, key};
+      if (drag?.operation === 'pan' && displayed) {
+        displayed = {from: displayed.from, to: displayed.to, key};
+      } else {
+        displayed = {from, to, key};
+      }
     }
     const currentSensors = mockMode
       ? (points.length ? [{...points[points.length - 1], deviceId: 'Mock data', format: 'Preview'}] : [])
@@ -376,10 +370,15 @@ function render({canvas, field, color}) {
   const width = canvas.clientWidth, height = canvas.clientHeight;
   if (width < 100 || !displayed) return;
   const ratio = window.devicePixelRatio || 1;
-  canvas.width = Math.round(width * ratio);
-  canvas.height = Math.round(height * ratio);
+  const targetWidth = Math.round(width * ratio);
+  const targetHeight = Math.round(height * ratio);
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+  }
   const ctx = canvas.getContext('2d');
-  ctx.scale(ratio, ratio);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
   const left = 48, right = width - 14, top = 12, bottom = height - 24;
   const duration = displayed.to - displayed.from;
   const x = at => left + (at - displayed.from) * (right - left) / duration;
@@ -409,7 +408,12 @@ function render({canvas, field, color}) {
     ctx.textAlign = i === 0 ? 'left' : i === ticks - 1 ? 'right' : 'center';
     ctx.fillText((duration > 172800000 ? date : clock).format(at), x(at), height - 6);
   }
-  const groups = source === points ? new Map([['legacy', visible]]) : new Map(sensors.filter(s => selectedSensors.has(s.deviceId)).map(s => [s.deviceId, visible.filter(p => p.deviceId === s.deviceId)]));
+  const groups = source === points
+    ? new Map([['legacy', visible]])
+    : new Map(sensors.filter(s => selectedSensors.has(s.deviceId)).map(s => [
+        s.deviceId,
+        (sensorGroups.get(s.deviceId) || []).filter(p => p[field] != null && p.at >= displayed.from && p.at <= displayed.to)
+      ]));
   for (const [deviceId, series] of groups) {
     const seriesColor = source === points ? color : sensorColor(deviceId);
     if (!series.length) continue;
@@ -456,7 +460,7 @@ function render({canvas, field, color}) {
     }
     if (hoveredCanvas === canvas && cursor[field] != null) drawHoverTooltip(ctx, canvas, cursor, x(cursor.at), y(cursor[field]));
   }
-  if (drag && drag.canvas === canvas) {
+  if (drag && drag.canvas === canvas && drag.operation !== 'pan') {
     const startX = Math.max(left, Math.min(right, drag.startX));
     const endX = Math.max(left, Math.min(right, drag.currentX));
     const color = drag.operation === 'delete' ? '#f08b82' : '#8dbcf0';
@@ -472,7 +476,9 @@ function setChartMode(mode) {
   chartMode = mode;
   get('smooth-mode').setAttribute('aria-pressed', mode === 'smooth');
   get('raw-mode').setAttribute('aria-pressed', mode === 'raw');
-  draw();
+  axisLimits = {};
+  cursor = null;
+  refresh();
 }
 
 async function confirmDeleteReadings(from, to, deviceIds) {
@@ -548,7 +554,7 @@ for (const {canvas} of charts) {
   };
   canvas.addEventListener('pointerdown', event => {
     if (!displayed || (event.button !== 0 && event.button !== 2)) return;
-    const operation = event.button === 2 ? 'delete' : 'zoom';
+    const operation = event.button === 2 ? 'delete' : (event.shiftKey ? 'zoom' : 'pan');
     if (operation === 'delete' && mockMode) {
       get('status').textContent = 'Turn off Mock data before deleting recorded readings';
       event.preventDefault();
@@ -563,7 +569,21 @@ for (const {canvas} of charts) {
     const x = event.clientX - rect.left;
     if (x < 48 || x > canvas.clientWidth - 14) return;
     if (operation === 'delete') event.preventDefault();
-    drag = {canvas, operation, startX: x, currentX: x, startAt: timeAt(event.clientX), currentAt: timeAt(event.clientX), sensorIds: operation === 'delete' ? [...selectedSensors] : []};
+    if (operation === 'pan') canvas.classList.add('panning');
+    drag = {
+      canvas,
+      operation,
+      startX: x,
+      currentX: x,
+      startAt: timeAt(event.clientX),
+      currentAt: timeAt(event.clientX),
+      originFrom: displayed.from,
+      originTo: displayed.to,
+      span: displayed.to - displayed.from,
+      lastFetchedTo: displayed.to,
+      lastFetchAt: 0,
+      sensorIds: operation === 'delete' ? [...selectedSensors] : []
+    };
     cursor = null;
     hoveredCanvas = null;
     canvas.setPointerCapture(event.pointerId);
@@ -573,7 +593,27 @@ for (const {canvas} of charts) {
     if (!displayed) return;
     if (drag?.canvas === canvas) {
       const rect = canvas.getBoundingClientRect();
-      drag.currentX = event.clientX - rect.left;
+      const x = event.clientX - rect.left;
+      drag.currentX = x;
+      if (drag.operation === 'pan') {
+        const plotWidth = Math.max(1, canvas.clientWidth - 62);
+        const deltaTime = -((x - drag.startX) / plotWidth) * drag.span;
+        const now = Date.now();
+        const nextTo = Math.min(now, Math.max(drag.span, Math.round(drag.originTo + deltaTime)));
+        const nextFrom = nextTo - drag.span;
+        displayed = {from: nextFrom, to: nextTo, key: displayed.key};
+        get('window').textContent = dateTime.format(nextFrom) + ' – ' + dateTime.format(nextTo);
+        draw();
+        const elapsedSinceFetch = performance.now() - drag.lastFetchAt;
+        if (elapsedSinceFetch >= 120 && Math.abs(nextTo - drag.lastFetchedTo) >= drag.span * 0.05) {
+          drag.lastFetchAt = performance.now();
+          drag.lastFetchedTo = nextTo;
+          pinnedEnd = nextTo >= now - 1000 ? null : nextTo;
+          get('live').setAttribute('aria-pressed', pinnedEnd === null);
+          void refresh();
+        }
+        return;
+      }
       drag.currentAt = timeAt(event.clientX);
       draw();
       return;
@@ -586,7 +626,19 @@ for (const {canvas} of charts) {
     if (drag?.canvas !== canvas) return;
     const selection = drag;
     drag = null;
-    if (Math.abs(selection.currentX - selection.startX) >= 8) {
+    canvas.classList.remove('panning');
+    if (selection.operation === 'pan') {
+      if (Math.abs(selection.currentX - selection.startX) >= 3) {
+        const plotWidth = Math.max(1, canvas.clientWidth - 62);
+        const deltaTime = -((selection.currentX - selection.startX) / plotWidth) * selection.span;
+        const now = Date.now();
+        const nextTo = Math.min(now, Math.max(selection.span, Math.round(selection.originTo + deltaTime)));
+        span = selection.span;
+        pinnedEnd = nextTo >= now - 1000 ? null : nextTo;
+        navigate();
+        return;
+      }
+    } else if (Math.abs(selection.currentX - selection.startX) >= 8) {
       const from = Math.max(displayed.from, Math.floor(Math.min(selection.startAt, selection.currentAt)));
       const to = Math.min(displayed.to, Math.ceil(Math.max(selection.startAt, selection.currentAt)));
       if (to - from >= 1000) {
@@ -605,11 +657,15 @@ for (const {canvas} of charts) {
     hoveredCanvas = null;
     draw();
   });
-  canvas.addEventListener('pointercancel', () => { drag = null; draw(); });
+  canvas.addEventListener('pointercancel', () => { drag = null; canvas.classList.remove('panning'); draw(); });
   canvas.addEventListener('contextmenu', event => event.preventDefault());
   canvas.addEventListener('pointerleave', () => { if (!drag) { cursor = null; hoveredCanvas = null; draw(); } });
-  new ResizeObserver(refresh).observe(canvas);
 }
+let resizeTimer = null;
+new ResizeObserver(() => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(refresh, 150);
+}).observe(charts[0].canvas.parentElement);
 get('mock-mode').onclick = () => {
   mockMode = !mockMode;
   get('mock-mode').setAttribute('aria-pressed', mockMode);
